@@ -2,6 +2,8 @@ package com.christian.copiloto
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -31,6 +33,7 @@ class VoiceAssistant(
     private var lang = Lang.EN
     private var draft = ""
     private var retries = 0
+    private var lastMicError: String? = null
 
     fun start() {
         if (tts == null) {
@@ -69,7 +72,9 @@ class VoiceAssistant(
         current = msg
         retries = 0
         if (msg == null) {
-            speak(lang, t("That's all.", "Es todo.")) { onStatus("Done") }
+            speak(lang, t("That's all.", "Es todo.")) {
+                onStatus(if (lastMicError != null) "Done. Last mic problem: $lastMicError" else "Done")
+            }
             return
         }
         lang = Language.guess(msg.text)
@@ -137,7 +142,7 @@ class VoiceAssistant(
             speak(lang, t("Sorry, I didn't catch that.", "Perdón, no te escuché.")) { again() }
         } else {
             retries = 0
-            nextMessage()
+            speak(lang, t("Skipping this one.", "Me salto este.")) { nextMessage() }
         }
     }
 
@@ -162,22 +167,64 @@ class VoiceAssistant(
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
-    /** Listens once; calls back with what was heard, or null if nothing was understood. */
+    /**
+     * Listens once; calls back exactly once with what was heard, or null.
+     *
+     * Fixes for "it closes right away" on real phones:
+     *  - wait a moment after speaking, then beep, so the mic doesn't start
+     *    while the speaker is still echoing (that ends listening instantly)
+     *  - reuse one recognizer instead of destroying/recreating it each time
+     *    (recreating causes instant "client"/"busy" errors on many phones)
+     *  - those instant errors are retried quietly instead of giving up
+     *  - give people longer to start talking before it stops
+     *  - guard so a late error after a result can't run the flow twice
+     */
     private fun listen(onResult: (String?) -> Unit) {
+        main.postDelayed({ beepThenListen(onResult, attempt = 0) }, 400)
+    }
+
+    private fun beepThenListen(onResult: (String?) -> Unit, attempt: Int) {
+        if (tts == null) return // app was closed
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            onStatus("Speech recognition unavailable"); return
+            onStatus("Speech recognition unavailable: install or update the Google app"); return
         }
-        recognizer?.destroy()
-        val r = SpeechRecognizer.createSpeechRecognizer(context)
-        recognizer = r
-        onStatus("Listening…")
+        try {
+            ToneGenerator(AudioManager.STREAM_MUSIC, 60).startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+        } catch (_: Exception) {}
+        main.postDelayed({ startRecognizer(onResult, attempt) }, 300)
+    }
+
+    private fun startRecognizer(onResult: (String?) -> Unit, attempt: Int) {
+        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also { recognizer = it }
+        var handled = false
+        fun finish(heard: String?) {
+            if (handled) return
+            handled = true
+            onResult(heard)
+        }
+        onStatus("Listening… " + t("(talk after the beep)", "(habla después del bip)"))
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle?) {
-                val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (heard != null) retries = 0
-                onResult(heard)
+                val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()?.takeIf { it.isNotBlank() }
+                if (heard != null) { retries = 0; onStatus("Heard: $heard") }
+                finish(heard)
             }
-            override fun onError(error: Int) = onResult(null)
+            override fun onError(error: Int) {
+                if (handled) return
+                val instantFailure = error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                if (instantFailure && attempt < 2) {
+                    // Recognizer wasn't ready. Start fresh and try again without bothering you.
+                    handled = true
+                    recognizer?.destroy(); recognizer = null
+                    main.postDelayed({ startRecognizer(onResult, attempt + 1) }, 500)
+                    return
+                }
+                lastMicError = errorName(error)
+                onStatus("Mic problem: $lastMicError")
+                finish(null)
+            }
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
@@ -191,7 +238,28 @@ class VoiceAssistant(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.recognizerTag)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang.recognizerTag)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
         }
-        r.startListening(intent)
+        try {
+            r.cancel()
+            r.startListening(intent)
+        } catch (e: Exception) {
+            onStatus("Mic problem: ${e.message}")
+            finish(null)
+        }
+    }
+
+    private fun errorName(code: Int) = when (code) {
+        SpeechRecognizer.ERROR_NO_MATCH -> "didn't understand (7)"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "heard nothing (6)"
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "no internet ($code)"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphone permission is off (9)"
+        SpeechRecognizer.ERROR_CLIENT -> "recognizer not ready (5)"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer busy (8)"
+        SpeechRecognizer.ERROR_AUDIO -> "microphone in use (3)"
+        else -> "error $code"
     }
 }
