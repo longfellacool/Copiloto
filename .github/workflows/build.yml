@@ -39,7 +39,7 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon -PbuildNumber=${{ github.run_number }}
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon -PbuildNumber=${{ github.run_number }}
           cp app/build/outputs/apk/release/app-release.apk Copiloto.apk
 
       - name: Upload APK to this run

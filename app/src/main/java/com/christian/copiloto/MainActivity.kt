@@ -22,6 +22,8 @@ import android.widget.TextView
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
+    private lateinit var logView: TextView
+    private val logLines = ArrayDeque<String>()
     private lateinit var button: Button
     private lateinit var updateButton: Button
     private lateinit var assistant: VoiceAssistant
@@ -40,6 +42,13 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener { onButton() }
         }
+        // Running log of what the app heard and did, so problems are easy to report.
+        logView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+            setPadding(48, 0, 48, 0)
+            maxLines = 12
+        }
         updateButton = Button(this).apply {
             textSize = 18f
             visibility = View.GONE
@@ -50,12 +59,13 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             gravity = Gravity.CENTER
             addView(status)
+            addView(logView)
             addView(updateButton)
             addView(button, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { setMargins(48, 48, 48, 96) })
         })
 
-        assistant = VoiceAssistant(this) { text -> runOnUiThread { status.text = text } }
+        assistant = VoiceAssistant(this) { text -> runOnUiThread { addLog(text) } }
 
         // Quiet check for a newer version. Never interrupts reading; you tap to install.
         Updater.checkInBackground(this) { name ->
@@ -78,8 +88,8 @@ class MainActivity : Activity() {
                 button.text = "Allow microphone"
             }
             else -> {
-                button.text = "Read my messages"
                 assistant.start() // opening the app = "read my messages"
+                refreshButton()
             }
         }
     }
@@ -95,7 +105,24 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             !hasMic() ->
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            assistant.running -> assistant.stop()
             else -> assistant.start()
+        }
+        refreshButton()
+    }
+
+    private fun addLog(text: String) {
+        status.text = text
+        val time = java.text.SimpleDateFormat("h:mm:ss", java.util.Locale.US).format(java.util.Date())
+        logLines.addLast("$time  $text")
+        while (logLines.size > 12) logLines.removeFirst()
+        logView.text = logLines.joinToString("\n")
+        refreshButton()
+    }
+
+    private fun refreshButton() {
+        if (hasNotificationAccess() && hasMic()) {
+            button.text = if (assistant.running) "Stop" else "Read my messages"
         }
     }
 

@@ -52,4 +52,5 @@ android {
 // No extra libraries on purpose: everything uses built-in Android APIs,
 // which keeps builds fast and light.
 dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

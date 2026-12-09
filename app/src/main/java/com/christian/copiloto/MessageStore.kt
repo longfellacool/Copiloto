@@ -20,8 +20,14 @@ data class IncomingMessage(
 object MessageStore {
     private val messages = LinkedHashMap<String, IncomingMessage>()
 
+    /** Messages already read aloud, so a rescan of the shade doesn't repeat them. */
+    private val alreadyRead = LinkedHashSet<String>()
+
+    private fun signature(conversationId: String, text: String) = "$conversationId|$text"
+
     @Synchronized
     fun put(conversationId: String, message: IncomingMessage) {
+        if (signature(conversationId, message.text) in alreadyRead) return
         messages.remove(conversationId)
         messages[conversationId] = message
     }
@@ -33,6 +39,8 @@ object MessageStore {
 
     @Synchronized
     fun takeAll(): List<IncomingMessage> {
+        messages.forEach { (id, m) -> alreadyRead += signature(id, m.text) }
+        while (alreadyRead.size > 500) alreadyRead.remove(alreadyRead.first())
         val all = messages.values.toList()
         messages.clear()
         return all

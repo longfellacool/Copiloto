@@ -1,7 +1,10 @@
 package com.christian.copiloto
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Bundle
@@ -12,55 +15,93 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import java.util.Locale
 
 /**
  * The hands-free loop, one message at a time:
  *   read message -> "Want to reply?" -> listen -> "What should I say?" -> listen
  *   -> "Sending: ... Send it?" -> listen -> send
  * Prompts follow the language of each message (English or Spanish).
+ *
+ * Every run gets a session number. Any callback from an older run (a late TTS
+ * "done", a late recognizer result) is ignored, so two runs can never talk over
+ * each other or send twice. That was the cause of a lot of the flakiness.
  */
 class VoiceAssistant(
     private val context: Context,
-    private val onStatus: (String) -> Unit,
+    private val log: (String) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
+    private val audio = context.getSystemService(AudioManager::class.java)
+    private var focus: AudioFocusRequest? = null
+
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
+
+    private var session = 0
+    var running = false
+        private set
 
     private var queue = ArrayDeque<IncomingMessage>()
     private var current: IncomingMessage? = null
     private var lang = Lang.EN
     private var draft = ""
     private var retries = 0
-    private var lastMicError: String? = null
 
+    /** Starts reading. If already running, this does nothing (no double runs). */
     fun start() {
+        if (running) return
+        running = true
+        session++
         if (tts == null) {
             tts = TextToSpeech(context) { status ->
-                ttsReady = status == TextToSpeech.SUCCESS
-                if (ttsReady) main.post { readMessages() } else onStatus("Text-to-speech unavailable")
+                main.post {
+                    ttsReady = status == TextToSpeech.SUCCESS
+                    if (!running) return@post // stopped while the voice engine was loading
+                    if (ttsReady) readMessages() else finish("Text-to-speech isn't working on this phone")
+                }
             }
         } else if (ttsReady) {
             readMessages()
         }
     }
 
-    fun shutdown() {
+    /** Stops the current run right away (button press or leaving the app). */
+    fun stop(reason: String = "Stopped") {
+        session++
+        running = false
         main.removeCallbacksAndMessages(null)
+        recognizer?.cancel()
+        tts?.stop()
+        releaseFocus()
+        if (reason.isNotEmpty()) log(reason)
+    }
+
+    fun shutdown() {
+        stop("")
         recognizer?.destroy(); recognizer = null
         tts?.shutdown(); tts = null
         ttsReady = false
     }
 
+    private fun finish(status: String) {
+        running = false
+        releaseFocus()
+        log(status)
+    }
+
     // ---- Flow ----
 
     private fun readMessages() {
+        MessageListenerService.instance?.rescan()
         queue = ArrayDeque(MessageStore.takeAll())
+        log("Found ${queue.size} new message(s)")
         if (queue.isEmpty()) {
-            speak(Lang.EN, "No new messages.") { onStatus("No new messages") }
+            speak(Lang.EN, "No new messages.") { finish("No new messages") }
             return
         }
+        requestFocus()
         val n = queue.size
         speak(Lang.EN, if (n == 1) "You have one new message." else "You have $n new messages.") {
             nextMessage()
@@ -72,16 +113,19 @@ class VoiceAssistant(
         current = msg
         retries = 0
         if (msg == null) {
-            speak(lang, t("That's all.", "Es todo.")) {
-                onStatus(if (lastMicError != null) "Done. Last mic problem: $lastMicError" else "Done")
-            }
+            speak(lang, t("That's all.", "Es todo.")) { finish("Done") }
             return
         }
         lang = Language.guess(msg.text)
-        onStatus("${msg.sender}: ${msg.text}")
+        log("${msg.sender} (${msg.appName}): ${msg.text}")
         val intro = t("${msg.sender} on ${msg.appName} says:", "${msg.sender} en ${msg.appName} dice:")
         speak(lang, "$intro ${msg.text}") {
-            if (msg.replyAction == null) nextMessage() else askToReply()
+            if (msg.replyAction == null) {
+                log("(no reply button on this one)")
+                nextMessage()
+            } else {
+                askToReply()
+            }
         }
     }
 
@@ -94,7 +138,7 @@ class VoiceAssistant(
                     Language.isYes(heard) -> askForReply()
                     Language.isNo(heard) -> nextMessage()
                     // Said the reply straight away, e.g. "tell him I'm on my way"
-                    else -> confirm(stripLeadIn(heard))
+                    else -> confirm(cleanReply(heard))
                 }
             }
         }
@@ -103,7 +147,11 @@ class VoiceAssistant(
     private fun askForReply() {
         speak(lang, t("What should I say?", "¿Qué le digo?")) {
             listen { heard ->
-                if (heard == null) retryOr { askForReply() } else confirm(stripLeadIn(heard))
+                when {
+                    heard == null -> retryOr { askForReply() }
+                    Language.isStop(heard) -> stopAll()
+                    else -> confirm(cleanReply(heard))
+                }
             }
         }
     }
@@ -115,9 +163,14 @@ class VoiceAssistant(
                 when {
                     heard == null -> retryOr { confirm(draft) }
                     Language.isYes(heard) -> sendDraft()
-                    Language.isNo(heard) -> askForReply()
+                    Language.isNo(heard) -> {
+                        speak(lang, t("Okay, let's redo it.", "Va, otra vez.")) { askForReply() }
+                    }
                     Language.isStop(heard) -> stopAll()
-                    else -> retryOr { confirm(draft) }
+                    else -> {
+                        log("Wanted yes or no, heard: $heard")
+                        retryOr { confirm(draft) }
+                    }
                 }
             }
         }
@@ -125,15 +178,19 @@ class VoiceAssistant(
 
     private fun sendDraft() {
         val msg = current ?: return nextMessage()
-        val ok = ReplySender.send(context, msg, draft)
-        speak(lang, if (ok) t("Sent.", "Enviado.") else t("Sorry, that didn't send.", "No se pudo mandar.")) {
-            nextMessage()
+        val problem = ReplySender.send(context, msg, draft)
+        if (problem == null) {
+            log("Sent to ${msg.sender}: $draft")
+            speak(lang, t("Sent.", "Enviado.")) { nextMessage() }
+        } else {
+            log("Send failed: $problem")
+            speak(lang, t("Sorry, that didn't send.", "No se pudo mandar.")) { nextMessage() }
         }
     }
 
     private fun stopAll() {
         queue.clear()
-        speak(lang, t("Okay.", "Va.")) { onStatus("Stopped") }
+        speak(lang, t("Okay.", "Va.")) { finish("Stopped") }
     }
 
     /** Give the person two more tries before moving on. */
@@ -146,84 +203,120 @@ class VoiceAssistant(
         }
     }
 
-    private fun stripLeadIn(s: String): String =
-        s.replace(Regex("^(tell (him|her|them)|say|dile( que)?|que)\\s+", RegexOption.IGNORE_CASE), "")
+    /** "Tell him I'm on my way." -> "I'm on my way." */
+    private fun cleanReply(s: String): String =
+        s.trim()
+            .replace(Regex("^(tell (him|her|them)( that)?|say( that)?|reply|dile( que)?|contéstale( que)?|que)\\s+",
+                RegexOption.IGNORE_CASE), "")
             .replaceFirstChar { it.uppercase() }
 
     private fun t(en: String, es: String) = if (lang == Lang.ES) es else en
 
-    // ---- Speech plumbing ----
+    // ---- Speaking ----
 
     private fun speak(l: Lang, text: String, then: () -> Unit) {
         val engine = tts ?: return
-        engine.language = l.locale
-        val id = System.nanoTime().toString()
+        val mySession = session
+        setVoice(engine, l)
+        val id = "u" + System.nanoTime()
+        val next = Runnable { if (mySession == session) then() }
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) { if (utteranceId == id) main.post(then) }
+            override fun onDone(utteranceId: String?) { if (utteranceId == id) main.post(next) }
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { if (utteranceId == id) main.post(then) }
+            override fun onError(utteranceId: String?) { if (utteranceId == id) main.post(next) }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {}
         })
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+        val params = Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+        }
+        if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, id) == TextToSpeech.ERROR) {
+            // Never stall silently: carry on even if this line couldn't be spoken.
+            log("Couldn't speak: $text")
+            main.postDelayed(next, 500)
+        }
     }
+
+    /** Picks a voice for the language, falling back if Mexican Spanish isn't installed. */
+    private fun setVoice(engine: TextToSpeech, l: Lang) {
+        val options = if (l == Lang.ES)
+            listOf(l.locale, Locale("es", "US"), Locale("es", "ES"), Locale("es"))
+        else listOf(l.locale, Locale.ENGLISH)
+        for (loc in options) {
+            if (engine.setLanguage(loc) >= TextToSpeech.LANG_AVAILABLE) return
+        }
+        log("No ${if (l == Lang.ES) "Spanish" else "English"} voice installed")
+    }
+
+    // ---- Listening ----
 
     /**
      * Listens once; calls back exactly once with what was heard, or null.
-     *
-     * Fixes for "it closes right away" on real phones:
-     *  - wait a moment after speaking, then beep, so the mic doesn't start
-     *    while the speaker is still echoing (that ends listening instantly)
-     *  - reuse one recognizer instead of destroying/recreating it each time
-     *    (recreating causes instant "client"/"busy" errors on many phones)
-     *  - those instant errors are retried quietly instead of giving up
-     *  - give people longer to start talking before it stops
-     *  - guard so a late error after a result can't run the flow twice
+     *  - waits for the speaker to go quiet, then beeps: talk after the beep
+     *  - prefers Google's recognizer (some phones default to one that fails)
+     *  - quietly retries "not ready / busy" errors
+     *  - ignores late results from an earlier question
      */
     private fun listen(onResult: (String?) -> Unit) {
-        main.postDelayed({ beepThenListen(onResult, attempt = 0) }, 400)
+        val mySession = session
+        main.postDelayed({
+            if (mySession != session) return@postDelayed
+            beep()
+            main.postDelayed({ if (mySession == session) startRecognizer(mySession, onResult, 0) }, 350)
+        }, 400)
     }
 
-    private fun beepThenListen(onResult: (String?) -> Unit, attempt: Int) {
-        if (tts == null) return // app was closed
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            onStatus("Speech recognition unavailable: install or update the Google app"); return
-        }
+    private fun beep() {
         try {
-            ToneGenerator(AudioManager.STREAM_MUSIC, 60).startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            main.postDelayed({ tone.release() }, 400)
         } catch (_: Exception) {}
-        main.postDelayed({ startRecognizer(onResult, attempt) }, 300)
     }
 
-    private fun startRecognizer(onResult: (String?) -> Unit, attempt: Int) {
-        val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also { recognizer = it }
+    private fun newRecognizer(): SpeechRecognizer {
+        val google = ComponentName(
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.voicesearch.serviceapi.GoogleRecognitionService")
+        val hasGoogle = try {
+            context.packageManager.getServiceInfo(google, 0); true
+        } catch (_: Exception) { false }
+        return if (hasGoogle) SpeechRecognizer.createSpeechRecognizer(context, google)
+        else SpeechRecognizer.createSpeechRecognizer(context)
+    }
+
+    private fun startRecognizer(mySession: Int, onResult: (String?) -> Unit, attempt: Int) {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            finish("Speech recognition unavailable: install or update the Google app"); return
+        }
+        val r = recognizer ?: newRecognizer().also { recognizer = it }
         var handled = false
-        fun finish(heard: String?) {
-            if (handled) return
+        fun deliver(heard: String?) {
+            if (handled || mySession != session) return
             handled = true
             onResult(heard)
         }
-        onStatus("Listening… " + t("(talk after the beep)", "(habla después del bip)"))
+        log(t("Listening… talk after the beep", "Escuchando… habla después del bip"))
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle?) {
                 val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()?.takeIf { it.isNotBlank() }
-                if (heard != null) { retries = 0; onStatus("Heard: $heard") }
-                finish(heard)
+                    ?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                if (heard != null) { retries = 0; log("Heard: \"$heard\"") } else log("Heard nothing")
+                deliver(heard)
             }
             override fun onError(error: Int) {
-                if (handled) return
-                val instantFailure = error == SpeechRecognizer.ERROR_CLIENT ||
-                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                if (instantFailure && attempt < 2) {
-                    // Recognizer wasn't ready. Start fresh and try again without bothering you.
+                if (handled || mySession != session) return
+                val notReady = error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                    error == 11 /* ERROR_SERVER_DISCONNECTED */
+                if (notReady && attempt < 2) {
                     handled = true
                     recognizer?.destroy(); recognizer = null
-                    main.postDelayed({ startRecognizer(onResult, attempt + 1) }, 500)
+                    main.postDelayed({ if (mySession == session) startRecognizer(mySession, onResult, attempt + 1) }, 600)
                     return
                 }
-                lastMicError = errorName(error)
-                onStatus("Mic problem: $lastMicError")
-                finish(null)
+                log("Mic problem: " + errorName(error))
+                deliver(null)
             }
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
@@ -239,16 +332,14 @@ class VoiceAssistant(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang.recognizerTag)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
         }
         try {
-            r.cancel()
             r.startListening(intent)
         } catch (e: Exception) {
-            onStatus("Mic problem: ${e.message}")
-            finish(null)
+            log("Mic problem: ${e.message}")
+            deliver(null)
         }
     }
 
@@ -260,6 +351,26 @@ class VoiceAssistant(
         SpeechRecognizer.ERROR_CLIENT -> "recognizer not ready (5)"
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer busy (8)"
         SpeechRecognizer.ERROR_AUDIO -> "microphone in use (3)"
+        12 -> "language not supported (12)"
+        13 -> "language not downloaded (13)"
         else -> "error $code"
+    }
+
+    // ---- Audio focus: pause music while reading and listening ----
+
+    private fun requestFocus() {
+        if (focus != null) return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .build()
+        audio?.requestAudioFocus(req)
+        focus = req
+    }
+
+    private fun releaseFocus() {
+        focus?.let { audio?.abandonAudioFocusRequest(it) }
+        focus = null
     }
 }
