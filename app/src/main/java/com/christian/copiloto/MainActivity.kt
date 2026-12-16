@@ -338,6 +338,17 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { tap(it); settingsOpen = false; render() }
         }, lp(MATCH_PARENT, dp(56)).apply { topMargin = dp(20) })
+
+        addView(TextView(context).apply {
+            val version = try {
+                packageManager.getPackageInfo(packageName, 0).versionName
+            } catch (_: Exception) { null }
+            text = "Coded by Chris Esquivel" + (version?.let { "  ·  v$it" } ?: "")
+            textSize = 13f
+            gravity = Gravity.CENTER
+            letterSpacing = 0.04f
+            setTextColor(textSoft)
+        }, lp(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(18) })
     }
 
     private fun settingRow(title: String, subtitle: String, control: View) = LinearLayout(this).apply {
