@@ -2,6 +2,8 @@ package com.christian.copiloto
 
 import android.app.Notification
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -31,6 +33,24 @@ class MessageListenerService : NotificationListenerService() {
         private const val MAX_LINES = 5
     }
 
+    private val main = Handler(Looper.getMainLooper())
+    private var rescanning = false
+
+    /** Fallback reader for when Android won't start the background service: read only. */
+    private var backupReader: VoiceAssistant? = null
+
+    private val autoRead = Runnable {
+        if (!MessageStore.hasUnannounced()) return@Runnable
+        if (AssistantService.startAuto(this)) return@Runnable
+        val r = backupReader ?: VoiceAssistant(this, { Log.i(TAG, it) }).also { backupReader = it }
+        r.start(auto = true, canListen = false)
+    }
+
+    override fun onDestroy() {
+        backupReader?.shutdown(); backupReader = null
+        super.onDestroy()
+    }
+
     override fun onListenerConnected() {
         instance = this
         rescan()
@@ -45,10 +65,13 @@ class MessageListenerService : NotificationListenerService() {
      * before the service started or while Android had it paused.
      */
     fun rescan() {
+        rescanning = true
         try {
             activeNotifications?.forEach { onNotificationPosted(it) }
         } catch (e: Exception) {
             Log.w(TAG, "rescan failed: ${e.message}")
+        } finally {
+            rescanning = false
         }
     }
 
@@ -99,6 +122,13 @@ class MessageListenerService : NotificationListenerService() {
                 lineIds = ids.filter { it in fresh },
             )
         )
+
+        // Real time: read it out as soon as it arrives. Waits a moment because
+        // apps often post the same chat two or three times in a row.
+        if (!rescanning && Prefs.autoRead(this)) {
+            main.removeCallbacks(autoRead)
+            main.postDelayed(autoRead, 2500)
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

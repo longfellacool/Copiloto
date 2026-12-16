@@ -49,8 +49,9 @@ android {
     }
 }
 
-// No extra libraries on purpose: everything uses built-in Android APIs,
-// which keeps builds fast and light.
+// Kept light on purpose: built-in Android APIs, plus Google's on-device
+// translator (free, works offline once the language pack is downloaded).
 dependencies {
+    implementation("com.google.mlkit:translate:17.0.3")
     testImplementation("junit:junit:4.13.2")
 }

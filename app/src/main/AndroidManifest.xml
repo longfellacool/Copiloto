@@ -5,6 +5,7 @@
     <!-- Keeps reading when you switch to Maps or the screen locks -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Over-the-air updates from GitHub Releases -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -51,7 +52,7 @@
         <service
             android:name=".AssistantService"
             android:exported="false"
-            android:foregroundServiceType="microphone" />
+            android:foregroundServiceType="microphone|mediaPlayback" />
 
         <receiver
             android:name=".InstallResultReceiver"

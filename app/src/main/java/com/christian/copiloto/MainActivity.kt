@@ -24,6 +24,7 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.Switch
 import android.widget.TextView
 
 /**
@@ -70,6 +71,13 @@ class MainActivity : Activity() {
     private lateinit var activityCard: LinearLayout
     private lateinit var logView: TextView
 
+    private lateinit var settingsPanel: LinearLayout
+    private lateinit var autoSwitch: Switch
+    private lateinit var hearChip: TextView
+    private lateinit var replyChip: TextView
+    private lateinit var translateNote: TextView
+    private var settingsOpen = false
+
     private var pulse: ValueAnimator? = null
     private var lastStatus = ""
 
@@ -86,6 +94,7 @@ class MainActivity : Activity() {
         content.addView(updateBannerView(), lp(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
         content.addView(setupCardView(), lp(MATCH_PARENT, 0, 1f).apply { topMargin = dp(24) })
         content.addView(micAreaView(), lp(MATCH_PARENT, 0, 1f))
+        content.addView(settingsPanelView(), lp(MATCH_PARENT, 0, 1f).apply { topMargin = dp(20) })
         content.addView(activityCardView(), lp(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
 
         val root = FrameLayout(this).apply {
@@ -140,9 +149,11 @@ class MainActivity : Activity() {
         val needsAccess = !hasNotificationAccess()
         val needsMic = !needsAccess && !hasMic()
         val setup = needsAccess || needsMic
+        val showSettings = settingsOpen && !setup
         setupCard.visibility = if (setup) View.VISIBLE else View.GONE
-        micArea.visibility = if (setup) View.GONE else View.VISIBLE
-        activityCard.visibility = if (setup || logView.text.isNullOrEmpty()) View.GONE else View.VISIBLE
+        micArea.visibility = if (setup || showSettings) View.GONE else View.VISIBLE
+        settingsPanel.visibility = if (showSettings) View.VISIBLE else View.GONE
+        activityCard.visibility = if (setup || showSettings || logView.text.isNullOrEmpty()) View.GONE else View.VISIBLE
 
         when {
             needsAccess -> {
@@ -253,6 +264,140 @@ class MainActivity : Activity() {
         pill.addView(pillDot, lp(dp(8), dp(8)).apply { marginEnd = dp(8) })
         pill.addView(pillText)
         addView(pill)
+
+        addView(ImageView(context).apply {
+            setImageResource(R.drawable.ic_settings)
+            setColorFilter(textSoft)
+            contentDescription = "Settings"
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = ripple(GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(card) })
+            isClickable = true
+            setOnClickListener { tap(it); settingsOpen = !settingsOpen; refreshSettings(); render() }
+        }, lp(dp(44), dp(44)).apply { marginStart = dp(10) })
+    }
+
+    // ---- Settings ----
+
+    private fun settingsPanelView() = LinearLayout(this).apply {
+        settingsPanel = this
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+
+        addView(TextView(context).apply {
+            text = "Settings"
+            textSize = 28f
+            setTextColor(textMain)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+
+        val group = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(card, dp(24).toFloat())
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+
+        autoSwitch = Switch(context).apply {
+            thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Color.WHITE, Color.parseColor("#C3C9D6")))
+            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(blue, Color.parseColor("#3A4152")))
+            setOnCheckedChangeListener { _, on -> Prefs.setAutoRead(this@MainActivity, on) }
+        }
+        group.addView(settingRow("Read messages as they arrive",
+            "Reads new texts out loud right away. To answer by voice, keep Copiloto open on screen.",
+            autoSwitch))
+        group.addView(divider())
+
+        hearChip = chip { cycle(Prefs.hearIn(this@MainActivity)).let { Prefs.setHearIn(this@MainActivity, it); prepare(it) } }
+        group.addView(settingRow("Translate messages I hear",
+            "Reads each message to you in this language.", hearChip))
+        group.addView(divider())
+
+        replyChip = chip { cycle(Prefs.replyIn(this@MainActivity)).let { Prefs.setReplyIn(this@MainActivity, it); prepare(it) } }
+        group.addView(settingRow("Translate my replies",
+            "Say it in any language, it's sent in this one. You hear it before it sends.", replyChip))
+
+        addView(group, lp(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
+
+        translateNote = TextView(context).apply {
+            textSize = 13f
+            setTextColor(textSoft)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            text = "Translation runs on your phone and works without signal once its language pack (about 30 MB) is downloaded."
+        }
+        addView(translateNote, lp(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14); marginStart = dp(4); marginEnd = dp(4) })
+
+        addView(TextView(context).apply {
+            text = "Done"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            background = ripple(GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(cyan, blue))
+                .apply { cornerRadius = dp(100).toFloat() })
+            isClickable = true
+            setOnClickListener { tap(it); settingsOpen = false; render() }
+        }, lp(MATCH_PARENT, dp(56)).apply { topMargin = dp(20) })
+    }
+
+    private fun settingRow(title: String, subtitle: String, control: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(16), 0, dp(16))
+        val texts = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(context).apply {
+            text = title
+            textSize = 17f
+            setTextColor(textMain)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        texts.addView(TextView(context).apply {
+            text = subtitle
+            textSize = 13f
+            setTextColor(textSoft)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }, lp(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        addView(texts, lp(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(14) })
+        addView(control)
+    }
+
+    private fun divider() = View(this).apply { setBackgroundColor(Color.parseColor("#252B38")) }
+        .also { it.layoutParams = lp(MATCH_PARENT, dp(1)) }
+
+    private fun chip(onTap: () -> Unit) = TextView(this).apply {
+        textSize = 14f
+        gravity = Gravity.CENTER
+        minWidth = dp(92)
+        setPadding(dp(14), dp(9), dp(14), dp(9))
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        isClickable = true
+        setOnClickListener { tap(it); onTap(); refreshSettings() }
+    }
+
+    /** Off -> Español -> English -> Off */
+    private fun cycle(l: Lang?): Lang? = when (l) { null -> Lang.ES; Lang.ES -> Lang.EN; Lang.EN -> null }
+
+    private fun label(l: Lang?) = when (l) { null -> "Off"; Lang.ES -> "Español"; Lang.EN -> "English" }
+
+    private fun refreshSettings() {
+        autoSwitch.isChecked = Prefs.autoRead(this)
+        for ((chipView, value) in listOf(hearChip to Prefs.hearIn(this), replyChip to Prefs.replyIn(this))) {
+            chipView.text = label(value)
+            chipView.setTextColor(if (value == null) textSoft else Color.WHITE)
+            chipView.background = ripple(rounded(if (value == null) Color.parseColor("#252B38") else blue, dp(100).toFloat()))
+        }
+    }
+
+    /** Fetches the language pack now, so translating in the car is instant. */
+    private fun prepare(l: Lang?) {
+        l ?: return
+        translateNote.text = "Downloading the ${label(l)} language pack…"
+        Translator.prepare(l) { ok ->
+            runOnUiThread {
+                translateNote.text = if (ok) "${label(l)} is ready. Translation works without signal now."
+                    else "Couldn't download the language pack yet. It will try again when you have signal."
+            }
+        }
     }
 
     private fun updateBannerView() = TextView(this).apply {

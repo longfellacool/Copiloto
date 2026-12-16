@@ -24,6 +24,7 @@ class AssistantService : Service() {
     companion object {
         private const val ACTION_START = "com.christian.copiloto.START"
         private const val ACTION_STOP = "com.christian.copiloto.STOP"
+        private const val EXTRA_AUTO = "auto"
         private const val CHANNEL = "reading"
         private const val NOTIFICATION_ID = 1
 
@@ -39,6 +40,20 @@ class AssistantService : Service() {
         fun start(context: Context) {
             val i = Intent(context, AssistantService::class.java).setAction(ACTION_START)
             context.startForegroundService(i)
+        }
+
+        /**
+         * A message just came in and "Read new messages as they arrive" is on.
+         * Returns false if Android wouldn't let the app start from the background.
+         */
+        fun startAuto(context: Context): Boolean = if (running) true else try {
+            // (Already talking? The new message is picked up at the end of the current one.)
+            val i = Intent(context, AssistantService::class.java)
+                .setAction(ACTION_START).putExtra(EXTRA_AUTO, true)
+            context.startForegroundService(i)
+            true
+        } catch (e: Exception) {
+            false
         }
 
         fun stop(context: Context) {
@@ -58,10 +73,10 @@ class AssistantService : Service() {
             return START_NOT_STICKY
         }
         // Must call startForeground right away after startForegroundService.
-        goForeground()
+        val canListen = goForeground()
         val a = assistant ?: VoiceAssistant(this, ::log) { stopSelf() }.also { assistant = it }
         running = true
-        a.start()
+        a.start(auto = intent?.getBooleanExtra(EXTRA_AUTO, false) == true, canListen = canListen)
         return START_NOT_STICKY
     }
 
@@ -84,7 +99,8 @@ class AssistantService : Service() {
         listener?.invoke(text)
     }
 
-    private fun goForeground() {
+    /** Returns true if the mic may be used; false means read aloud only. */
+    private fun goForeground(): Boolean {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Reading messages", NotificationManager.IMPORTANCE_LOW))
@@ -102,10 +118,20 @@ class AssistantService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= 30) {
-            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
+        if (Build.VERSION.SDK_INT < 30) {
             startForeground(NOTIFICATION_ID, n)
+            return true
+        }
+        return try {
+            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            true
+        } catch (e: Exception) {
+            // Android 14+ only allows the mic when Copiloto's screen is open (or
+            // was just opened). In the background it can still read aloud.
+            try {
+                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } catch (_: Exception) {}
+            false
         }
     }
 }

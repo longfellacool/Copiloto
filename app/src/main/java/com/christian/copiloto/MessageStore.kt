@@ -10,6 +10,7 @@ data class IncomingMessage(
     val text: String,
     val replyAction: Notification.Action?, // null if this notification can't be replied to
     val lineIds: List<String> = emptyList(), // one id per chat line, so each is read only once
+    val announced: Boolean = false, // read out automatically, but not answered yet
     val receivedAt: Long = System.currentTimeMillis(),
 )
 
@@ -40,14 +41,29 @@ object MessageStore {
     }
 
     @Synchronized
-    fun takeAll(): List<IncomingMessage> {
-        messages.values.forEach { alreadyRead += it.lineIds }
-        while (alreadyRead.size > 1000) alreadyRead.remove(alreadyRead.first())
-        val all = messages.values.toList()
-        messages.clear()
-        return all
+    fun takeAll(): List<IncomingMessage> = take(onlyNew = false, keep = false)
+
+    /**
+     * Messages to read now.
+     *  onlyNew: skip ones already announced automatically.
+     *  keep:    leave them waiting (marked announced) so you can still answer
+     *           them later by opening Copiloto, e.g. when the mic isn't allowed.
+     */
+    @Synchronized
+    fun take(onlyNew: Boolean, keep: Boolean): List<IncomingMessage> {
+        val picked = messages.filterValues { !onlyNew || !it.announced }
+        if (keep) {
+            picked.forEach { (id, m) -> messages[id] = m.copy(announced = true) }
+        } else {
+            picked.forEach { (id, m) -> alreadyRead += m.lineIds; messages.remove(id) }
+            while (alreadyRead.size > 1000) alreadyRead.remove(alreadyRead.first())
+        }
+        return picked.values.toList()
     }
 
     @Synchronized
     fun count(): Int = messages.size
+
+    @Synchronized
+    fun hasUnannounced(): Boolean = messages.values.any { !it.announced }
 }

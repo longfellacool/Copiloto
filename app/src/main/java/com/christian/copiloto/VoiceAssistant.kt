@@ -49,11 +49,20 @@ class VoiceAssistant(
     private var current: IncomingMessage? = null
     private var lang = Lang.EN
     private var draft = ""
+    private var draftLang = Lang.EN
+    private var spokenText = "" // the message as read aloud (translated if that's on)
     private var retries = 0
 
+    /** True when started because a message just came in, not because you asked. */
+    private var auto = false
+    /** False when Android won't let us use the mic right now: read only, reply later. */
+    private var canListen = true
+
     /** Starts reading. If already running, this does nothing (no double runs). */
-    fun start() {
+    fun start(auto: Boolean = false, canListen: Boolean = true) {
         if (running) return
+        this.auto = auto
+        this.canListen = canListen
         running = true
         session++
         if (tts == null) {
@@ -96,38 +105,73 @@ class VoiceAssistant(
 
     // ---- Flow ----
 
+    private fun takeMessages(): List<IncomingMessage> =
+        if (auto) MessageStore.take(onlyNew = true, keep = !canListen) else MessageStore.takeAll()
+
     private fun readMessages() {
         MessageListenerService.instance?.rescan()
-        queue = ArrayDeque(MessageStore.takeAll())
+        queue = ArrayDeque(takeMessages())
         log("Found ${queue.size} new message(s)")
         if (queue.isEmpty()) {
-            speak(Lang.EN, "No new messages.") { finish("No new messages") }
+            if (auto) finish("") else speak(Lang.EN, "No new messages.") { finish("No new messages") }
             return
         }
         requestFocus()
         val n = queue.size
-        speak(Lang.EN, if (n == 1) "You have one new message." else "You have $n new messages.") {
-            nextMessage()
+        val intro = when {
+            auto && n == 1 -> "New message."
+            n == 1 -> "You have one new message."
+            else -> "You have $n new messages."
         }
+        speak(Lang.EN, intro) { nextMessage() }
     }
 
     private fun nextMessage() {
+        // Anything that came in while we were talking gets read too.
+        if (queue.isEmpty()) queue.addAll(takeMessages())
         val msg = queue.removeFirstOrNull()
         current = msg
         retries = 0
         if (msg == null) {
-            speak(lang, t("That's all.", "Es todo.")) { finish("Done") }
+            when {
+                !canListen -> speak(lang, t("Open Copiloto to reply.", "Abre Copiloto para responder.")) { finish("Done") }
+                auto -> finish("Done")
+                else -> speak(lang, t("That's all.", "Es todo.")) { finish("Done") }
+            }
             return
         }
-        lang = Language.guess(msg.text)
         log("${msg.sender} (${msg.appName}): ${msg.text}")
-        val intro = t("${msg.sender} on ${msg.appName} says:", "${msg.sender} en ${msg.appName} dice:")
-        speak(lang, "$intro ${msg.text}") {
-            if (msg.replyAction == null) {
-                log("(no reply button on this one)")
-                nextMessage()
-            } else {
-                askToReply()
+        val hearIn = Prefs.hearIn(context)
+        if (hearIn == null || Language.guess(msg.text) == hearIn) {
+            readAloud(msg, msg.text, Language.guess(msg.text), translated = false)
+            return
+        }
+        val mySession = session
+        Translator.translate(msg.text, hearIn) { result ->
+            main.post {
+                if (mySession != session) return@post
+                if (result == null) log("Couldn't translate, reading the original")
+                else log("Translated: $result")
+                if (result == null) readAloud(msg, msg.text, Language.guess(msg.text), translated = false)
+                else readAloud(msg, result, hearIn, translated = true)
+            }
+        }
+    }
+
+    private fun readAloud(msg: IncomingMessage, text: String, l: Lang, translated: Boolean) {
+        lang = l
+        spokenText = text
+        val intro = if (translated) t("${msg.sender} on ${msg.appName} says, translated:",
+                "${msg.sender} en ${msg.appName} dice, traducido:")
+            else t("${msg.sender} on ${msg.appName} says:", "${msg.sender} en ${msg.appName} dice:")
+        speak(lang, "$intro $text") {
+            when {
+                !canListen -> nextMessage()
+                msg.replyAction == null -> {
+                    log("(no reply button on this one)")
+                    nextMessage()
+                }
+                else -> askToReply()
             }
         }
     }
@@ -142,7 +186,7 @@ class VoiceAssistant(
                     Language.isYes(heard) -> askForReply()
                     Language.isNo(heard) -> nextMessage()
                     // Said the reply straight away, e.g. "tell him I'm on my way"
-                    else -> confirm(cleanReply(heard))
+                    else -> prepareReply(cleanReply(heard))
                 }
             }
         }
@@ -151,7 +195,8 @@ class VoiceAssistant(
     /** "What did she say?" -> read the same message again, then ask again. */
     private fun repeatMessage() {
         val msg = current ?: return nextMessage()
-        speak(lang, msg.text) { askToReply() }
+        if (current == null) return nextMessage()
+        speak(lang, spokenText) { askToReply() }
     }
 
     private fun askForReply() {
@@ -160,7 +205,32 @@ class VoiceAssistant(
                 when {
                     heard == null -> retryOr { askForReply() }
                     Language.isStop(heard) -> stopAll()
-                    else -> confirm(cleanReply(heard))
+                    else -> prepareReply(cleanReply(heard))
+                }
+            }
+        }
+    }
+
+    /** Translates your reply first if "Translate my replies" is on. */
+    private fun prepareReply(text: String) {
+        val replyIn = Prefs.replyIn(context)
+        if (replyIn == null || Language.guess(text) == replyIn) {
+            draftLang = lang
+            confirm(text)
+            return
+        }
+        val mySession = session
+        Translator.translate(text, replyIn) { result ->
+            main.post {
+                if (mySession != session) return@post
+                if (result == null) {
+                    log("Couldn't translate your reply, keeping it as you said it")
+                    draftLang = lang
+                    confirm(text)
+                } else {
+                    log("Reply translated: $result")
+                    draftLang = replyIn
+                    confirm(result)
                 }
             }
         }
@@ -168,7 +238,9 @@ class VoiceAssistant(
 
     private fun confirm(text: String) {
         draft = text
-        speak(lang, t("Sending: $text. Send it?", "Voy a mandar: $text. ¿Lo mando?")) {
+        // Said in the reply's language, so a translated reply is read in the right voice.
+        val prompt = if (draftLang == Lang.ES) "Voy a mandar: $text. ¿Lo mando?" else "Sending: $text. Send it?"
+        speak(draftLang, prompt) {
             listen { heard ->
                 when {
                     heard == null -> retryOr { confirm(draft) }
