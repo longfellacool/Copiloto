@@ -48,6 +48,16 @@ object Language {
         "stop", "that's all", "thats all", "quit", "exit", "ya estuvo", "basta", "detente", "para",
     )
 
+    // "Say that again" at any question (idea borrowed from Dicio's command matching).
+    private val repeat = setOf(
+        "repeat", "repeat that", "say that again", "again", "what", "what did he say",
+        "what did she say", "read it again", "come again", "huh",
+        "repite", "repítelo", "repitelo", "otra vez", "qué", "que", "qué dijo", "que dijo",
+        "cómo", "como", "mande", "léelo otra vez", "leelo otra vez",
+    )
+
+    fun isRepeat(heard: String) = Language.words(heard).joinToString(" ") in repeat
+
     fun isYes(heard: String) = isAnswer(heard, yes)
     fun isNo(heard: String) = isAnswer(heard, no)
     fun isStop(heard: String) = isAnswer(heard, stop)

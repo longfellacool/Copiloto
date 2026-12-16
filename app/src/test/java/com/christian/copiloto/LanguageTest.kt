@@ -43,4 +43,13 @@ class LanguageTest {
         assertEquals(Lang.EN, Language.guess("Are you coming home?"))
         assertEquals(Lang.EN, Language.guess("ok"))
     }
+
+    @Test fun repeatRequests() {
+        for (s in listOf("Repeat.", "Say that again", "¿Qué?", "Repite", "Otra vez", "Mande")) {
+            assertTrue("should be repeat: $s", Language.isRepeat(s))
+        }
+        for (s in listOf("Qué bueno, nos vemos", "Como a las cinco", "Again tomorrow then")) {
+            assertFalse("reply mistaken for repeat: $s", Language.isRepeat(s))
+        }
+    }
 }

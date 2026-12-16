@@ -26,6 +26,9 @@ class MessageListenerService : NotificationListenerService() {
             "com.google.android.apps.messaging" to "Messages",
             "com.samsung.android.messaging" to "Messages",
         )
+
+        /** Most lines read from one chat at once, so a long thread doesn't go on forever. */
+        private const val MAX_LINES = 5
     }
 
     override fun onListenerConnected() {
@@ -58,23 +61,33 @@ class MessageListenerService : NotificationListenerService() {
 
         val extras = n.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: return
-        val latest = latestMessage(n) ?: return
+        if (title == appName) return // "checking for new messages" etc.
+        val conversationId = sbn.packageName + "|" + (n.shortcutId ?: title)
 
-        // After you reply, WhatsApp/Messages re-post the chat with YOUR reply as
-        // the newest line. Without this check Copiloto read your own reply back
-        // to you as if it were a new message from them.
-        if (latest.fromMe) return
+        // Everything they wrote since your last reply. After you reply,
+        // WhatsApp/Messages re-post the chat with YOUR reply as the newest line,
+        // so this comes back empty and nothing is read back to you.
+        val lines = linesSinceMyLastReply(n).filter { it.text.isNotBlank() }
+        if (lines.isEmpty()) return
 
-        val text = latest.text.trim()
-        if (text.isBlank() || title == appName) return // "checking for new messages" etc.
+        // Each line gets an id from its time and text, so a re-posted
+        // notification isn't read twice but "ok" sent again tomorrow still is.
+        val ids = lines.map { "$conversationId|${it.time}|${it.text}" }
+        val fresh = MessageStore.unread(ids).toSet()
+        val newLines = lines.filterIndexed { i, _ -> ids[i] in fresh }.takeLast(MAX_LINES)
+        if (newLines.isEmpty()) return
 
-        // In a group chat the title is the group name; say who wrote it.
+        // In a group chat the title is the group name; say who wrote each line.
+        val isGroup = newLines.any { it.sender != null && it.sender != title }
+        val manySenders = newLines.map { it.sender }.distinct().size > 1
         val sender = when {
-            latest.sender != null && latest.sender != title -> "${latest.sender} in $title"
+            isGroup && !manySenders -> "${newLines.last().sender} in $title"
             else -> title
         }
+        val text = newLines.joinToString(". ") { line ->
+            if (isGroup && manySenders && line.sender != null) "${line.sender}: ${line.text}" else line.text
+        }
 
-        val conversationId = sbn.packageName + "|" + (n.shortcutId ?: title)
         MessageStore.put(
             conversationId,
             IncomingMessage(
@@ -83,6 +96,7 @@ class MessageListenerService : NotificationListenerService() {
                 sender = sender,
                 text = text,
                 replyAction = findReplyAction(n),
+                lineIds = ids.filter { it in fresh },
             )
         )
     }
@@ -92,28 +106,34 @@ class MessageListenerService : NotificationListenerService() {
         if (sbn.packageName in SUPPORTED_APPS) MessageStore.removeByKey(sbn.key)
     }
 
-    private class Latest(val text: String, val sender: String?, val fromMe: Boolean)
+    private class Line(val text: String, val sender: String?, val time: Long)
 
-    /** Messaging apps keep the newest line at the end of EXTRA_MESSAGES. */
-    private fun latestMessage(n: Notification): Latest? {
-        val messages = n.extras.getParcelableArray(Notification.EXTRA_MESSAGES)
-        val last = messages?.lastOrNull() as? Bundle
-        if (last != null) {
-            val text = last.getCharSequence("text")?.toString() ?: return null
+    /**
+     * Messaging apps keep the chat lines, oldest first, in EXTRA_MESSAGES.
+     * Returns the lines after your own most recent one.
+     */
+    private fun linesSinceMyLastReply(n: Notification): List<Line> {
+        val bundles = n.extras.getParcelableArray(Notification.EXTRA_MESSAGES)?.mapNotNull { it as? Bundle }
+        if (bundles.isNullOrEmpty()) {
+            val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: return emptyList()
+            return listOf(Line(text, null, 0L))
+        }
+        val selfName = n.extras.getCharSequence(Notification.EXTRA_SELF_DISPLAY_NAME)?.toString()
+        val all = bundles.mapNotNull { b ->
+            val text = b.getCharSequence("text")?.toString()?.trim() ?: return@mapNotNull null
             // Messages from others carry a sender name or Person; yours usually don't.
             val person = if (android.os.Build.VERSION.SDK_INT >= 28)
-                last.getParcelable<android.app.Person>("sender_person")?.name?.toString() else null
-            val senderName = last.getCharSequence("sender")?.toString() ?: person
-            val selfName = n.extras.getCharSequence(Notification.EXTRA_SELF_DISPLAY_NAME)?.toString()
+                b.getParcelable<android.app.Person>("sender_person")?.name?.toString() else null
+            val senderName = b.getCharSequence("sender")?.toString() ?: person
             // Only call it "yours" when we're sure: it's labelled as you, or it has
             // no sender AND it's a reply Copiloto just sent. Otherwise we'd risk
             // silently dropping real messages from apps that leave the sender out.
             val fromMe = (selfName != null && senderName == selfName) ||
                 (senderName == null && ReplySender.wasJustSent(text))
-            return Latest(text, senderName, fromMe)
+            Line(text, senderName, b.getLong("time")) to fromMe
         }
-        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: return null
-        return Latest(text, null, fromMe = false)
+        val lastMine = all.indexOfLast { it.second }
+        return all.drop(lastMine + 1).map { it.first }
     }
 
     /** The "Reply" button: an action that accepts free-typed text. */

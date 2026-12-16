@@ -9,25 +9,27 @@ data class IncomingMessage(
     val sender: String,
     val text: String,
     val replyAction: Notification.Action?, // null if this notification can't be replied to
+    val lineIds: List<String> = emptyList(), // one id per chat line, so each is read only once
     val receivedAt: Long = System.currentTimeMillis(),
 )
 
 /**
  * Holds unread messages in memory until you ask to hear them.
- * One entry per conversation: a newer message replaces the older one,
- * so you hear the latest thing each person said.
+ * One entry per conversation. If someone sent three texts in a row you hear
+ * all three (it used to read only the last one), and each line is read once.
  */
 object MessageStore {
     private val messages = LinkedHashMap<String, IncomingMessage>()
 
-    /** Messages already read aloud, so a rescan of the shade doesn't repeat them. */
+    /** Chat lines already read aloud, so a rescan of the shade doesn't repeat them. */
     private val alreadyRead = LinkedHashSet<String>()
 
-    private fun signature(conversationId: String, text: String) = "$conversationId|$text"
+    /** Keeps only the line ids that haven't been read aloud yet. */
+    @Synchronized
+    fun unread(lineIds: List<String>): List<String> = lineIds.filter { it !in alreadyRead }
 
     @Synchronized
     fun put(conversationId: String, message: IncomingMessage) {
-        if (signature(conversationId, message.text) in alreadyRead) return
         messages.remove(conversationId)
         messages[conversationId] = message
     }
@@ -39,8 +41,8 @@ object MessageStore {
 
     @Synchronized
     fun takeAll(): List<IncomingMessage> {
-        messages.forEach { (id, m) -> alreadyRead += signature(id, m.text) }
-        while (alreadyRead.size > 500) alreadyRead.remove(alreadyRead.first())
+        messages.values.forEach { alreadyRead += it.lineIds }
+        while (alreadyRead.size > 1000) alreadyRead.remove(alreadyRead.first())
         val all = messages.values.toList()
         messages.clear()
         return all

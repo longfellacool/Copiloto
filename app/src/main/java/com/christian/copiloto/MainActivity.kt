@@ -23,10 +23,8 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var logView: TextView
-    private val logLines = ArrayDeque<String>()
     private lateinit var button: Button
     private lateinit var updateButton: Button
-    private lateinit var assistant: VoiceAssistant
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,8 +63,6 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { setMargins(48, 48, 48, 96) })
         })
 
-        assistant = VoiceAssistant(this) { text -> runOnUiThread { addLog(text) } }
-
         // Quiet check for a newer version. Never interrupts reading; you tap to install.
         Updater.checkInBackground(this) { name ->
             runOnUiThread {
@@ -88,15 +84,31 @@ class MainActivity : Activity() {
                 button.text = "Allow microphone"
             }
             else -> {
-                assistant.start() // opening the app = "read my messages"
-                refreshButton()
+                askForNotificationPermissionOnce()
+                AssistantService.start(this) // opening the app = "read my messages"
             }
         }
+        // Live log while the screen is open. Reading itself keeps going in the
+        // background (AssistantService) when you leave, until it's done or you say stop.
+        AssistantService.listener = { text -> runOnUiThread { addLog(text) } }
+        showHistory()
+        refreshButton()
     }
 
     override fun onPause() {
         super.onPause()
-        assistant.shutdown()
+        AssistantService.listener = null
+    }
+
+    /** Android 13+: lets the "Copiloto is reading" notification with its Stop button show. */
+    private fun askForNotificationPermissionOnce() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        val perm = "android.permission.POST_NOTIFICATIONS"
+        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("copiloto", MODE_PRIVATE)
+        if (prefs.getBoolean("askedNotif", false)) return
+        prefs.edit().putBoolean("askedNotif", true).apply()
+        requestPermissions(arrayOf(perm), 2)
     }
 
     private fun onButton() {
@@ -105,24 +117,25 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             !hasMic() ->
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            assistant.running -> assistant.stop()
-            else -> assistant.start()
+            AssistantService.running -> AssistantService.stop(this)
+            else -> AssistantService.start(this)
         }
         refreshButton()
     }
 
     private fun addLog(text: String) {
-        status.text = text
-        val time = java.text.SimpleDateFormat("h:mm:ss", java.util.Locale.US).format(java.util.Date())
-        logLines.addLast("$time  $text")
-        while (logLines.size > 12) logLines.removeFirst()
-        logView.text = logLines.joinToString("\n")
+        if (text.isNotEmpty()) status.text = text
+        showHistory()
         refreshButton()
+    }
+
+    private fun showHistory() {
+        logView.text = synchronized(AssistantService.history) { AssistantService.history.joinToString("\n") }
     }
 
     private fun refreshButton() {
         if (hasNotificationAccess() && hasMic()) {
-            button.text = if (assistant.running) "Stop" else "Read my messages"
+            button.text = if (AssistantService.running) "Stop" else "Read my messages"
         }
     }
 

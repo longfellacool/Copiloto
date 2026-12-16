@@ -30,6 +30,8 @@ import java.util.Locale
 class VoiceAssistant(
     private val context: Context,
     private val log: (String) -> Unit,
+    /** Called when a run ends on its own ("That's all", no messages, "stop"). */
+    private val onIdle: () -> Unit = {},
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val audio = context.getSystemService(AudioManager::class.java)
@@ -89,6 +91,7 @@ class VoiceAssistant(
         running = false
         releaseFocus()
         log(status)
+        onIdle()
     }
 
     // ---- Flow ----
@@ -135,6 +138,7 @@ class VoiceAssistant(
                 when {
                     heard == null -> retryOr { askToReply() }
                     Language.isStop(heard) -> stopAll()
+                    Language.isRepeat(heard) -> repeatMessage()
                     Language.isYes(heard) -> askForReply()
                     Language.isNo(heard) -> nextMessage()
                     // Said the reply straight away, e.g. "tell him I'm on my way"
@@ -142,6 +146,12 @@ class VoiceAssistant(
                 }
             }
         }
+    }
+
+    /** "What did she say?" -> read the same message again, then ask again. */
+    private fun repeatMessage() {
+        val msg = current ?: return nextMessage()
+        speak(lang, msg.text) { askToReply() }
     }
 
     private fun askForReply() {
@@ -162,6 +172,7 @@ class VoiceAssistant(
             listen { heard ->
                 when {
                     heard == null -> retryOr { confirm(draft) }
+                    Language.isRepeat(heard) -> confirm(draft)
                     Language.isYes(heard) -> sendDraft()
                     Language.isNo(heard) -> {
                         speak(lang, t("Okay, let's redo it.", "Va, otra vez.")) { askForReply() }
@@ -206,7 +217,7 @@ class VoiceAssistant(
     /** "Tell him I'm on my way." -> "I'm on my way." */
     private fun cleanReply(s: String): String =
         s.trim()
-            .replace(Regex("^(tell (him|her|them)( that)?|say( that)?|reply|dile( que)?|contéstale( que)?|que)\\s+",
+            .replace(Regex("^(tell (him|her|them)( that)?|say that|reply that|dile( que)?|contéstale( que)?|respóndele( que)?)\\s+",
                 RegexOption.IGNORE_CASE), "")
             .replaceFirstChar { it.uppercase() }
 
@@ -215,7 +226,7 @@ class VoiceAssistant(
     // ---- Speaking ----
 
     private fun speak(l: Lang, text: String, then: () -> Unit) {
-        val engine = tts ?: return
+        val engine = tts ?: run { finish("Voice engine closed"); return }
         val mySession = session
         setVoice(engine, l)
         val id = "u" + System.nanoTime()
@@ -262,7 +273,7 @@ class VoiceAssistant(
         main.postDelayed({
             if (mySession != session) return@postDelayed
             beep()
-            main.postDelayed({ if (mySession == session) startRecognizer(mySession, onResult, 0) }, 350)
+            main.postDelayed({ if (mySession == session) startRecognizer(mySession, onResult, 0, offline = false) }, 350)
         }, 400)
     }
 
@@ -285,7 +296,7 @@ class VoiceAssistant(
         else SpeechRecognizer.createSpeechRecognizer(context)
     }
 
-    private fun startRecognizer(mySession: Int, onResult: (String?) -> Unit, attempt: Int) {
+    private fun startRecognizer(mySession: Int, onResult: (String?) -> Unit, attempt: Int, offline: Boolean) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             finish("Speech recognition unavailable: install or update the Google app"); return
         }
@@ -312,7 +323,18 @@ class VoiceAssistant(
                 if (notReady && attempt < 2) {
                     handled = true
                     recognizer?.destroy(); recognizer = null
-                    main.postDelayed({ if (mySession == session) startRecognizer(mySession, onResult, attempt + 1) }, 600)
+                    main.postDelayed({ if (mySession == session) startRecognizer(mySession, onResult, attempt + 1, offline) }, 600)
+                    return
+                }
+                // No signal (common on the road): try again with the phone's offline
+                // speech model instead of giving up. Same idea as Vosk, minus the 50 MB.
+                val noNetwork = error == SpeechRecognizer.ERROR_NETWORK ||
+                    error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+                    error == SpeechRecognizer.ERROR_SERVER
+                if (noNetwork && !offline) {
+                    handled = true
+                    log("No signal, using offline voice")
+                    main.post { if (mySession == session) startRecognizer(mySession, onResult, attempt, offline = true) }
                     return
                 }
                 log("Mic problem: " + errorName(error))
@@ -334,6 +356,14 @@ class VoiceAssistant(
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            if (offline) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            // Spanglish: on Android 14+ let Google switch between English and Spanish
+            // mid-answer instead of forcing the message's language. Older phones ignore these.
+            val both = arrayListOf("en-US", "es-MX")
+            putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
+            putStringArrayListExtra("android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES", both)
+            putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "balanced")
+            putStringArrayListExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES", both)
         }
         try {
             r.startListening(intent)
@@ -346,7 +376,7 @@ class VoiceAssistant(
     private fun errorName(code: Int) = when (code) {
         SpeechRecognizer.ERROR_NO_MATCH -> "didn't understand (7)"
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "heard nothing (6)"
-        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "no internet ($code)"
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER -> "no internet ($code)"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphone permission is off (9)"
         SpeechRecognizer.ERROR_CLIENT -> "recognizer not ready (5)"
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer busy (8)"
