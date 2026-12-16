@@ -17,10 +17,15 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Test and build debug APK
+      - name: Test and build debug and release APKs
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          set -o pipefail
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon 2>&1 | tee build.log || {
+            # Surface the errors as annotations, readable without logging in.
+            grep -E "Error|error:|e: |FAILURE|What went wrong" -A3 build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Copiloto-test-apk
