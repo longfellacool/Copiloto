@@ -49,6 +49,21 @@
             </intent-filter>
         </service>
 
+        <!-- Android Auto: shows Copiloto on the car screen and answers
+             "Hey Google, open Copiloto" / "Hey Google, play Copiloto" -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
+        <service
+            android:name=".CarMediaService"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".AssistantService"
             android:exported="false"

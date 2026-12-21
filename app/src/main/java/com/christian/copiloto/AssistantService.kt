@@ -34,6 +34,9 @@ class AssistantService : Service() {
         /** The screen listens here for the live log while it's open. */
         @Volatile var listener: ((String) -> Unit)? = null
 
+        /** The Android Auto screen watches here: (reading?, latest status). */
+        @Volatile var carWatcher: ((Boolean, String) -> Unit)? = null
+
         /** Last few log lines, so reopening the screen shows what happened. */
         val history = ArrayDeque<String>()
 
@@ -51,6 +54,17 @@ class AssistantService : Service() {
             val i = Intent(context, AssistantService::class.java)
                 .setAction(ACTION_START).putExtra(EXTRA_AUTO, true)
             context.startForegroundService(i)
+            true
+        } catch (e: Exception) {
+            false
+        }
+
+        /**
+         * Started from the car screen or "Hey Google, play Copiloto" (not from the
+         * phone screen). Returns false if Android wouldn't allow it from the background.
+         */
+        fun startFromCar(context: Context): Boolean = try {
+            context.startForegroundService(Intent(context, AssistantService::class.java).setAction(ACTION_START))
             true
         } catch (e: Exception) {
             false
@@ -76,6 +90,7 @@ class AssistantService : Service() {
         val canListen = goForeground()
         val a = assistant ?: VoiceAssistant(this, ::log) { stopSelf() }.also { assistant = it }
         running = true
+        carWatcher?.invoke(true, "Reading your messages")
         a.start(auto = intent?.getBooleanExtra(EXTRA_AUTO, false) == true, canListen = canListen)
         return START_NOT_STICKY
     }
@@ -85,6 +100,7 @@ class AssistantService : Service() {
         assistant?.shutdown()
         assistant = null
         listener?.invoke("") // let the screen refresh its button
+        carWatcher?.invoke(false, "")
         super.onDestroy()
     }
 
@@ -97,6 +113,7 @@ class AssistantService : Service() {
             }
         }
         listener?.invoke(text)
+        if (text.isNotEmpty()) carWatcher?.invoke(running, text)
     }
 
     /** Returns true if the mic may be used; false means read aloud only. */

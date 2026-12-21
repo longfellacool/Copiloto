@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lets Android Auto list Copiloto on the car screen (as an audio app). -->
+<automotiveApp>
+    <uses name="media" />
+</automotiveApp>

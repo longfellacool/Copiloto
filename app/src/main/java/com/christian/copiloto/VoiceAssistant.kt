@@ -6,7 +6,8 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.ToneGenerator
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +28,17 @@ import java.util.Locale
  * "done", a late recognizer result) is ignored, so two runs can never talk over
  * each other or send twice. That was the cause of a lot of the flakiness.
  */
+/**
+ * How Copiloto's voice is played: as a navigation voice, like Google Maps
+ * directions. Android Auto sends that through the car speakers even when the
+ * car is on the radio, and lowers or pauses music while it talks. Over plain
+ * Bluetooth and on the phone speaker it behaves like normal media sound.
+ */
+val VOICE_AUDIO: AudioAttributes = AudioAttributes.Builder()
+    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+    .build()
+
 class VoiceAssistant(
     private val context: Context,
     private val log: (String) -> Unit,
@@ -105,8 +117,9 @@ class VoiceAssistant(
 
     // ---- Flow ----
 
+    // When the mic isn't allowed, messages stay waiting so you can answer them later.
     private fun takeMessages(): List<IncomingMessage> =
-        if (auto) MessageStore.take(onlyNew = true, keep = !canListen) else MessageStore.takeAll()
+        MessageStore.take(onlyNew = auto, keep = !canListen)
 
     private fun readMessages() {
         MessageListenerService.instance?.rescan()
@@ -310,10 +323,8 @@ class VoiceAssistant(
             override fun onError(utteranceId: String?) { if (utteranceId == id) main.post(next) }
             override fun onStop(utteranceId: String?, interrupted: Boolean) {}
         })
-        val params = Bundle().apply {
-            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-        }
-        if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, id) == TextToSpeech.ERROR) {
+        engine.setAudioAttributes(VOICE_AUDIO)
+        if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), id) == TextToSpeech.ERROR) {
             // Never stall silently: carry on even if this line couldn't be spoken.
             log("Couldn't speak: $text")
             main.postDelayed(next, 500)
@@ -349,11 +360,27 @@ class VoiceAssistant(
         }, 400)
     }
 
+    /** Short "talk now" beep, sent the same way as the voice so it's heard in the car too. */
     private fun beep() {
         try {
-            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-            main.postDelayed({ tone.release() }, 400)
+            val rate = 44100
+            val n = rate * 150 / 1000
+            val pcm = ShortArray(n) { i ->
+                val fade = minOf(1.0, minOf(i, n - i) / (rate * 0.01)) // soft edges, no click
+                (Math.sin(2 * Math.PI * 880 * i / rate) * fade * 0.5 * Short.MAX_VALUE).toInt().toShort()
+            }
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(VOICE_AUDIO)
+                .setAudioFormat(AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setBufferSizeInBytes(n * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track.write(pcm, 0, n)
+            track.play()
+            main.postDelayed({ track.release() }, 400)
         } catch (_: Exception) {}
     }
 
@@ -463,9 +490,7 @@ class VoiceAssistant(
     private fun requestFocus() {
         if (focus != null) return
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioAttributes(VOICE_AUDIO)
             .build()
         audio?.requestAudioFocus(req)
         focus = req
